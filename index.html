@@ -1080,7 +1080,7 @@
         </div>
 
         <p class="home-desc">
-          선생님 15인의 응원 아이템을 먹고<br />5,000m 스테이지마다 쉬어가며 1위에 도전!
+          옥정중학교 선생님의 사랑과 응원으로 <br />5,000m 스테이지마다 쉬어가며 1위에 도전!
         </p>
 
         <button type="button" class="ticker-btn" onclick="openShoutModal()">
@@ -1114,7 +1114,7 @@
 
           <div class="audio-toggle-grid">
             <button type="button" id="btn-pause-bgm" class="audio-pill-btn on" onclick="toggleBgmPref()">
-              <span>🎵 교가 BGM</span>
+              <span>🎵 BGM</span>
               <span id="label-pause-bgm" class="audio-pill-state">ON</span>
             </button>
             <button type="button" id="btn-pause-sfx" class="audio-pill-btn on" onclick="toggleSfxPref()">
@@ -1608,6 +1608,7 @@
       let currentStep = 0;
       let nextNoteTime = 0;
       let currentBpm = 128;
+      let silentUnlocked = false;
 
       function loadPrefs() {
         try {
@@ -1624,6 +1625,19 @@
       function savePrefs() {
         try {
           SafeStorage.set(PREF_KEY, JSON.stringify({ muted, bgmOn, sfxOn }));
+        } catch (e) {}
+      }
+
+      function playSilentUnlockBuffer() {
+        if (!ctx) return;
+        try {
+          const buf = ctx.createBuffer(1, 1, 22050);
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(ctx.destination);
+          if (typeof src.start === "function") src.start(0);
+          else if (typeof src.noteOn === "function") src.noteOn(0);
+          silentUnlocked = true;
         } catch (e) {}
       }
 
@@ -1645,7 +1659,11 @@
             bgmDuckGain = ctx.createGain();
             sfxGain = ctx.createGain();
 
-            bgmDuckGain.gain.setValueAtTime(1.0, ctx.currentTime);
+            // 모바일 초기 생성 시 즉시 게인 값 확정
+            masterGain.gain.value = muted ? 0.0 : 0.72;
+            bgmGain.gain.value = bgmOn ? 0.42 : 0.0;
+            bgmDuckGain.gain.value = 1.0;
+            sfxGain.gain.value = sfxOn ? 0.85 : 0.0;
 
             bgmGain.connect(bgmDuckGain);
             bgmDuckGain.connect(lpFilter);
@@ -1660,11 +1678,20 @@
             for (let i = 0; i < bufLen; i++) {
               data[i] = Math.random() * 2 - 1;
             }
-
-            applyGains();
           }
-          if (ctx.state === "suspended") {
-            ctx.resume().catch(() => {});
+
+          // 모바일(iOS Safari / 안드로이드) 무음 버퍼 재생 + suspended/interrupted 상태 모두 재개
+          if (!silentUnlocked || ctx.state !== "running") {
+            playSilentUnlockBuffer();
+          }
+          if (ctx.state !== "running" && typeof ctx.resume === "function") {
+            ctx.resume().then(() => {
+              applyGains();
+              if (bgmPlaying) {
+                nextNoteTime = ctx.currentTime + 0.05;
+                schedulerTick();
+              }
+            }).catch(() => {});
           }
           return true;
         } catch (e) {
@@ -1676,6 +1703,12 @@
         if (!ctx || !masterGain) return;
         try {
           const now = ctx.currentTime;
+          if (ctx.state !== "running") {
+            masterGain.gain.value = muted ? 0.0 : 0.72;
+            bgmGain.gain.value = bgmOn ? 0.42 : 0.0;
+            sfxGain.gain.value = sfxOn ? 0.85 : 0.0;
+            return;
+          }
           masterGain.gain.setTargetAtTime(muted ? 0.0 : 0.72, now, 0.02);
           bgmGain.gain.setTargetAtTime(bgmOn ? 0.42 : 0.0, now, 0.025);
           sfxGain.gain.setTargetAtTime(sfxOn ? 0.85 : 0.0, now, 0.015);
@@ -1690,25 +1723,27 @@
       function scheduleTone(dest, type, freq, startTime, dur, peakVol, slideToFreq) {
         if (!ctx || !dest || freq <= 0 || dur <= 0) return;
         try {
+          const st = Math.max(startTime, ctx.currentTime + 0.002);
           const osc = ctx.createOscillator();
           const env = ctx.createGain();
           osc.type = type;
-          osc.frequency.setValueAtTime(freq, startTime);
+          osc.frequency.setValueAtTime(freq, st);
           if (slideToFreq && slideToFreq > 0) {
-            osc.frequency.exponentialRampToValueAtTime(slideToFreq, startTime + dur);
+            osc.frequency.exponentialRampToValueAtTime(slideToFreq, st + dur);
           }
 
           const attack = Math.min(0.012, dur * 0.2);
           const release = Math.min(0.045, dur * 0.35);
-          env.gain.setValueAtTime(0.0001, startTime);
-          env.gain.linearRampToValueAtTime(peakVol, startTime + attack);
-          env.gain.setValueAtTime(peakVol * 0.78, Math.max(startTime + attack, startTime + dur - release));
-          env.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
+          const sustainEnd = Math.min(st + dur - 0.002, Math.max(st + attack, st + dur - release));
+          env.gain.setValueAtTime(0.0001, st);
+          env.gain.linearRampToValueAtTime(peakVol, st + attack);
+          env.gain.setValueAtTime(peakVol * 0.78, sustainEnd);
+          env.gain.exponentialRampToValueAtTime(0.0001, st + dur);
 
           osc.connect(env);
           env.connect(dest);
-          osc.start(startTime);
-          osc.stop(startTime + dur + 0.015);
+          osc.start(st);
+          osc.stop(st + dur + 0.015);
         } catch (e) {}
       }
 
@@ -1795,9 +1830,13 @@
       function schedulerTick() {
         if (!bgmPlaying || !ctx) return;
         try {
-          if (ctx.state === "suspended") return;
+          if (ctx.state !== "running") return;
           const eighthSec = 60 / currentBpm / 2;
-          const lookAhead = 0.12;
+          const lookAhead = 0.14;
+          // 모바일 지연/일시중지 복귀 시 음표 폭주 방지
+          if (nextNoteTime < ctx.currentTime - 0.25) {
+            nextNoteTime = ctx.currentTime + 0.04;
+          }
           while (nextNoteTime < ctx.currentTime + lookAhead) {
             scheduleBgmStep(currentStep, nextNoteTime, eighthSec);
             nextNoteTime += eighthSec;
@@ -1823,6 +1862,9 @@
       return {
         unlock() {
           ensureContext();
+        },
+        isRunning() {
+          return Boolean(ctx && ctx.state === "running");
         },
         getState() {
           return { muted, bgmOn, sfxOn };
@@ -2086,10 +2128,19 @@
       syncAudioButtonsUI();
     };
 
-    // 첫 사용자 제스처에서 모바일 AudioContext 자동 잠금 해제
-    ["pointerdown", "touchstart", "keydown", "click"].forEach((evt) => {
-      window.addEventListener(evt, () => RetroAudio.unlock(), { once: true, passive: true });
-    });
+    // 모바일 환경에서 AudioContext가 실제로 running 상태가 될 때까지 사용자 제스처마다 안전하게 잠금 해제
+    (function setupMobileAudioUnlock() {
+      const unlockEvents = ["touchstart", "touchend", "pointerdown", "click", "keydown"];
+      function handleUnlock() {
+        RetroAudio.unlock();
+        if (RetroAudio.isRunning()) {
+          unlockEvents.forEach((evt) => window.removeEventListener(evt, handleUnlock, true));
+        }
+      }
+      unlockEvents.forEach((evt) => {
+        window.addEventListener(evt, handleUnlock, { capture: true, passive: true });
+      });
+    })();
 
     /* =========================================================================
        [3] 스테이지 마일스톤 & 옥정중 선생님 15인 긍정 버프 아이템
@@ -2866,7 +2917,7 @@
 
       async submitScore(info, finalScore, stage, teachersCount, elapsedSec, bonusMeters) {
         const cleanScore = Math.floor(finalScore);
-        const maxPlausible = Math.max(1500, elapsedSec * 450 + bonusMeters + 1800);
+        const maxPlausible = Math.max(1500, elapsedSec * 580 + bonusMeters + 2000);
         if (cleanScore > maxPlausible || cleanScore < 0 || !Number.isFinite(cleanScore)) {
           return { saved: false, isPersonalBest: false, isNewFirst: false, reason: "비정상 점수로 감지되어 기록되지 않았습니다." };
         }
@@ -3759,11 +3810,12 @@
     }
 
     /**
-     * 스테이지별 완만 상승 속도 곡선 (15,000m 최대 1.50x)
-     * - Stage 1 (0 ~ 4,999m):      0.72x -> 0.94x
-     * - Stage 2 (5,000 ~ 9,999m):  1.00x -> 1.22x
-     * - Stage 3 (10,000 ~ 14,999m):1.28x -> 1.50x
-     * - Stage 4+ (15,000m+):       1.50x 고정
+     * 스테이지별 완만 상승 속도 곡선 (20,000m 이상 최대 2.00x)
+     * - Stage 1 (0 ~ 4,999m):       0.72x -> 0.94x
+     * - Stage 2 (5,000 ~ 9,999m):   1.00x -> 1.22x
+     * - Stage 3 (10,000 ~ 14,999m): 1.28x -> 1.50x
+     * - Stage 4 (15,000 ~ 19,999m): 1.56x -> 2.00x
+     * - Stage 5+ (20,000m+):        2.00x 고정
      */
     function getBaseSpeed(m) {
       const s = Math.max(0, m);
@@ -3779,7 +3831,11 @@
         const t = (s - 10000) / 5000;
         return 1.28 + 0.22 * Math.pow(t, 0.90);
       }
-      return 1.50;
+      if (s < 20000) {
+        const t = (s - 15000) / 5000;
+        return 1.56 + 0.44 * Math.pow(t, 0.90);
+      }
+      return 2.00;
     }
 
     function getPeriodNumber(m) {
@@ -4359,7 +4415,7 @@
       // 좌우 이동 입력
       const moveLeft = keys.left || touchDir.left;
       const moveRight = keys.right || touchDir.right;
-      const maxMoveSpeed = 355 + Math.min(75, (currentSpeedMult - 0.72) * 90);
+      const maxMoveSpeed = 355 + Math.min(120, (currentSpeedMult - 0.72) * 95);
 
       if (dragMode && dragTargetX !== null) {
         const diff = dragTargetX - player.x;
@@ -5073,6 +5129,17 @@
       });
 
       // 관리자 탭 전환
+      document.querySelectorAll(".admin-tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          adminTab = btn.dataset.adminTab;
+          document.querySelectorAll(".admin-tab-btn").forEach((b) => {
+            b.classList.toggle("active-amber", b.dataset.adminTab === adminTab);
+          });
+          cancelAdminResetAll();
+          renderAdminList();
+        });
+      });
+
       // 학번 입력 Enter 시 이름 칸으로 이동
       const studentIdInput = document.getElementById("input-student-id");
       if (studentIdInput) {
